@@ -3,6 +3,7 @@ use self::quote::{
     bounded_quote_computation, make_quote, reserve_proof_with_timeout,
     unlocked_monero_balance_with_timeout,
 };
+use crate::asb::peer_blocklist::PeerBlocklist;
 use crate::asb::{Behaviour, OutEvent};
 use crate::monero;
 use crate::network::cooperative_xmr_redeem_after_punish::CooperativeXmrRedeemRejectReason;
@@ -213,6 +214,10 @@ where
     lock_input_release_sender: mpsc::UnboundedSender<Vec<::bitcoin::OutPoint>>,
     lock_input_releases: mpsc::UnboundedReceiver<Vec<::bitcoin::OutPoint>>,
 
+    /// Peers refused new swap setups, read live from `<data.dir>/blocked_peers.txt` (fork,
+    /// 03/12/2026): two unsigned 0.26 and 0.36 BTC swaps from one taker immobilised 55 XMR twice.
+    peer_blocklist: PeerBlocklist,
+
     /// Channel for sending transfer proofs to Bobs. The sender is shared with every EventLoopHandle.
     /// The receiver is polled by the event loop to send transfer proofs over the network to Bob.
     ///
@@ -304,6 +309,10 @@ where
         let config_mtime = std::fs::metadata(&config_path)
             .and_then(|meta| meta.modified())
             .ok();
+        let peer_blocklist = match swap_env::config::Config::read(&config_path) {
+            Ok(config) => PeerBlocklist::new(&config.data.dir),
+            Err(_) => PeerBlocklist::disabled(),
+        };
 
         let event_loop = EventLoop {
             swarm,
@@ -348,6 +357,7 @@ where
             onion_service_handle,
             buffered_transfer_proofs: Default::default(),
             inflight_transfer_proofs: Default::default(),
+            peer_blocklist,
         };
 
         let service = EventLoopService::new(service_sender);
@@ -422,6 +432,7 @@ where
             tokio::select! {
                 _ = config_watch.tick() => {
                     self.reload_ask_spread_if_config_changed().await;
+                    self.reload_peer_blocklist().await;
                 }
                 swarm_event = self.swarm.select_next_some() => {
                     if let Some(metrics) = &self.metrics {
@@ -430,6 +441,14 @@ where
 
                     match swarm_event {
                         SwarmEvent::Behaviour(OutEvent::SwapSetupInitiated { peer_id, span, mut send_wallet_snapshot, mut check_lock_inputs, mut register_swap }) => {
+                            // Fork (03/12/2026): a peer on blocked_peers.txt gets no new swap. The
+                            // connection stays up (its running swaps still need it); dropping the
+                            // receiver fails the setup before any wallet work or lock.
+                            if self.is_peer_blocked(&peer_id) {
+                                tracing::warn!(peer = %peer_id, "Refused the swap setup of a blocked peer (blocked_peers.txt)");
+                                continue;
+                            }
+
                             // Fork (07/10/2026): a peer already flagged as a flood peer gets no
                             // wallet work. Dropping the receivers fails its setup.
                             if self.is_flood_peer(&peer_id) {
@@ -990,6 +1009,26 @@ where
         if self.flood_drops.is_multiple_of(FLOOD_DROPS_LOG_EVERY) {
             tracing::info!(drops = self.flood_drops, "Dropped flood connections");
         }
+    }
+
+    /// Re-read blocked_peers.txt when it changed on disk (fork, 03/12/2026). No restart needed.
+    async fn reload_peer_blocklist(&mut self) {
+        if let Some(entries) = self.peer_blocklist.reload_if_changed().await {
+            tracing::info!(
+                path = %self.peer_blocklist.path().display(),
+                entries,
+                "Reloaded the blocked peers without restart"
+            );
+        }
+    }
+
+    /// True while `peer` is on blocked_peers.txt and its expiry (if any) has not passed.
+    fn is_peer_blocked(&self, peer: &PeerId) -> bool {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        self.peer_blocklist.is_blocked(peer, now)
     }
 
     /// True while `peer` is flagged as a flood peer (fork, 07/10/2026).

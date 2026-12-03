@@ -1,6 +1,7 @@
 mod event_loop;
 pub mod metrics;
 mod network;
+mod peer_blocklist;
 mod recovery;
 pub mod rpc;
 
